@@ -1,0 +1,63 @@
+{
+	"name": "Parquet01",
+	"properties": {
+		"linkedServiceName": {
+			"referenceName": "AzureDataLakeStorage1",
+			"type": "LinkedServiceReference"
+		},
+		"parameters": {
+			"p_folder_path": {
+				"type": "string"
+			}
+		},
+		"annotations": [],
+		"type": "Parquet",
+		"typeProperties": {
+			"location": {
+				"type": "AzureBlobFSLocation",
+				"folderPath": {
+					"value": "@dataset().p_folder_path",
+					"type": "Expression"
+				},
+				"fileSystem": "bronze"
+			},
+			"compressionCodec": "snappy"
+		},
+		"schema": [
+			{
+				"name": "payment_id",
+				"type": "INT32"
+			},
+			{
+				"name": "ride_id",
+				"type": "INT32"
+			},
+			{
+				"name": "user_id",
+				"type": "INT32"
+			},
+			{
+				"name": "amount",
+				"type": "DECIMAL",
+				"precision": 38,
+				"scale": 18
+			},
+			{
+				"name": "payment_method",
+				"type": "UTF8"
+			},
+			{
+				"name": "payment_status",
+				"type": "UTF8"
+			},
+			{
+				"name": "transaction_id",
+				"type": "UTF8"
+			},
+			{
+				"name": "payment_time",
+				"type": "INT96"
+			}
+		]
+	}
+}
