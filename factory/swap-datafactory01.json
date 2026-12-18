@@ -1,0 +1,16 @@
+{
+	"name": "swap-datafactory01",
+	"properties": {
+		"trustModeClaimForMi": {
+			"value": "Disabled",
+			"editable": true,
+			"isExplicitlySet": false
+		}
+	},
+	"location": "centralindia",
+	"identity": {
+		"type": "SystemAssigned",
+		"principalId": "2b19d775-3d22-42f6-8aec-62ceb9d5a5d7",
+		"tenantId": "34b95a7d-2b45-482f-b947-3aa6e12abdb3"
+	}
+}
