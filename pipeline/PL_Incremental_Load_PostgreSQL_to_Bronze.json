@@ -145,7 +145,7 @@
               "type": "Lookup",
               "dependsOn": [
                 {
-                  "activity": "Copy_Table_to_Bronze",
+                  "activity": "Copy_Incremental_Changes_to_Bronze",
                   "dependencyConditions": [
                     "Succeeded"
                   ]
