@@ -18,14 +18,14 @@
 				"typeProperties": {
 					"source": {
 						"type": "PostgreSqlV2Source",
-						"query": "SELECT\n    table_id,\n    source_schema,\n    source_table,\n    load_type,\n    watermark_column,\n    last_watermark,\n    target_folder\nFROM public.etl_control_table\nWHERE\n    is_active = TRUE\n    AND source_schema ~ '^[a-zA-Z_][a-zA-Z0-9_]*$'\n    AND source_table ~ '^[a-zA-Z_][a-zA-Z0-9_]*$'\n    AND (\n        load_type = 'FULL_LOAD'\n        OR\n        (\n            load_type = 'INCREMENTAL'\n            AND watermark_column IS NOT NULL\n            AND watermark_column ~ '^[a-zA-Z_][a-zA-Z0-9_]*$'\n            AND last_watermark IS NOT NULL\n        )\n    )\nORDER BY table_id;",
+						"query": "SELECT\n    table_id,\n    source_schema,\n    source_table,\n    load_type,\n    watermark_column,\n    last_watermark,\n    target_folder\nFROM public.etl_control_table\nWHERE is_active = TRUE\nAND source_schema IS NOT NULL\nAND source_table IS NOT NULL\nAND (\n    UPPER(load_type) = 'FULL_LOAD'\n    OR (\n        UPPER(load_type) = 'INCREMENTAL'\n        AND watermark_column IS NOT NULL\n        AND last_watermark IS NOT NULL\n    )\n)\nORDER BY table_id;",
 						"queryTimeout": "02:00:00"
 					},
 					"dataset": {
 						"referenceName": "PostgreSqlTable1",
 						"type": "DatasetReference"
 					},
-					"firstRowOnly": false
+					"firstRowOnly": true
 				}
 			},
 			{
@@ -163,7 +163,7 @@
 								"source": {
 									"type": "PostgreSqlV2Source",
 									"query": {
-										"value": "@concat('SELECT update_watermark(', string(item().table_id), ', ''', activity('Capture_Upper_Watermark').output.firstRow.upper_watermark, '''::timestamp);')",
+										"value": "@concat(\n    'SELECT MAX(\"',\n    item().watermark_column,\n    '\") AS upper_watermark FROM \"',\n    item().source_schema,\n    '\".\"',\n    item().source_table,\n    '\"'\n)",
 										"type": "Expression"
 									},
 									"queryTimeout": "02:00:00"
