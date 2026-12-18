@@ -1,112 +1,113 @@
 # BFSI Data Engineering – On-Premises PostgreSQL to ADLS Gen2
 
-A metadata-driven Azure Data Factory (ADF) ingestion framework that incrementally extracts data from an on-premises PostgreSQL database and lands it in the Bronze layer of Azure Data Lake Storage Gen2 in Parquet format.
+A metadata-driven Azure Data Factory (ADF) ingestion framework that incrementally extracts data from on-premises PostgreSQL and lands Parquet files in the ADLS Gen2 Bronze layer.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[On-premises PostgreSQL] -->|Self-hosted Integration Runtime| B[Azure Data Factory]
-    B --> C[Lookup active tables<br/>etl_control_table]
-    C --> D[ForEach: parallel table processing]
-    D --> E[Incremental PostgreSQL query]
-    E --> F[Copy Data activity]
-    F --> G[ADLS Gen2 Bronze<br/>Parquet / date partitions]
-    F -->|On success only| H[Update table watermark]
-    H --> C
+    PG[(On-prem PostgreSQL)] -->|Self-hosted IR| ADF[Azure Data Factory]
+    ADF --> L[Lookup active metadata]
+    L --> F[ForEach table]
+    F --> U[Capture upper watermark]
+    U --> C[Copy exact window: low < watermark <= high]
+    C --> V[Run-scoped Bronze folder]
+    C -->|Success only| W[Commit captured high watermark]
+    W --> CT[(ETL control table)]
 ```
 
 ## Repository structure
 
 | Path | Purpose |
 |---|---|
-| `pipeline/ingest_from_onprem.json` | Metadata-driven ingestion and watermark orchestration |
+| `pipeline/ingest_from_onprem.json` | Metadata-driven incremental ingestion |
 | `dataset/PostgreSqlTable1.json` | PostgreSQL source/control-table dataset |
-| `dataset/Parquet01.json` | Parameterized Parquet sink dataset |
-| `linkedService/ls_PostgreSql.json` | PostgreSQL connectivity through the self-hosted IR |
+| `dataset/Parquet01.json` | Parameterized Parquet sink |
+| `linkedService/ls_PostgreSql.json` | PostgreSQL via self-hosted IR |
 | `linkedService/AzureDataLakeStorage1.json` | ADLS Gen2 connectivity |
-| `integrationRuntime/integrationRuntime1.json` | Self-hosted Integration Runtime definition |
+| `integrationRuntime/integrationRuntime1.json` | Self-hosted IR definition |
 | `factory/swap-datafactory01.json` | Data Factory resource metadata |
 
-## Processing flow
+## Pipeline execution
 
-1. **Discover active tables** – the Lookup activity reads active metadata rows from `etl_control_table`.
-2. **Process tables concurrently** – the ForEach activity processes up to four tables at a time.
-3. **Extract incrementally** – each table is filtered using its configured watermark column, previous watermark, and the pipeline trigger time.
-4. **Land Bronze data** – Copy Data writes Parquet files under the configured target folder, partitioned by trigger year, month, and day.
-5. **Advance the watermark** – only after a successful copy, the pipeline calls `update_watermark` with the maximum watermark value observed in that extraction window. This avoids advancing a table's watermark to the trigger timestamp when no rows were copied.
+1. `Get_Active_Tables` reads enabled metadata rows from `public.etl_control_table`.
+2. `Loop_BFSI_Tables` processes up to four tables concurrently.
+3. `Capture_Upper_Watermark` reads the source table's maximum eligible watermark before the copy begins. The value is fixed for that table's run.
+4. `Copy_Table_to_Bronze` extracts only rows in the bounded interval `last_watermark < watermark_column <= captured_upper_watermark`.
+5. Data is written to a run-specific folder under the `bronze` filesystem, partitioned by trigger date.
+6. `Update_Watermark` commits the same captured upper bound only after Copy succeeds. It does not re-query MAX after the copy.
 
-## Control-table contract
+This avoids the race in which a post-copy MAX query could see rows that were not included in the copy. If no eligible rows exist, the captured upper bound equals the previous watermark and the update is a no-op.
 
-The pipeline expects an `etl_control_table` table in the PostgreSQL database with the following fields:
+## PostgreSQL metadata contract
 
-| Column | Purpose |
+The pipeline expects `public.etl_control_table` to contain:
+
+| Column | Expected purpose |
 |---|---|
-| `table_id` | Unique numeric identifier passed to the watermark update function |
-| `source_schema` | PostgreSQL source schema |
-| `source_table` | PostgreSQL source table |
-| `watermark_column` | Timestamp-compatible incremental column |
-| `last_watermark` | Previously committed watermark |
-| `target_folder` | Relative destination folder inside the ADLS `bronze` filesystem |
-| `is_active` | Enables or disables ingestion for a table |
+| `table_id` | Unique numeric ID |
+| `source_schema` | Source schema |
+| `source_table` | Source table |
+| `watermark_column` | Timestamp-compatible column |
+| `last_watermark` | Last successfully committed timestamp |
+| `target_folder` | Relative folder inside the `bronze` filesystem |
+| `is_active` | Enables/disables ingestion |
 
-The database must also provide an `update_watermark(table_id, watermark_timestamp)` function compatible with the pipeline's final Lookup query. Keep the control table and function definitions version-controlled alongside your database deployment scripts.
+It also expects a PostgreSQL function:
 
-## Prerequisites and configuration
+```sql
+SELECT update_watermark(table_id, watermark_timestamp);
+```
 
-- Azure Data Factory in the target Azure region.
-- A running **self-hosted Integration Runtime** with network access to PostgreSQL.
-- PostgreSQL reachable from the machine hosting the self-hosted IR.
-- An ADLS Gen2 storage account with hierarchical namespace enabled and a `bronze` filesystem.
-- ADF managed identity or the configured linked-service identity granted the required ADLS data-plane permissions.
-- PostgreSQL credentials and storage credentials configured securely in ADF. Do not commit passwords, access keys, tokens, or exported credentials to source control.
+The function must update only the matching metadata row. Keep the function transactional and ensure `table_id` is unique.
 
-### Environment-specific settings
+**Metadata identifier rules:** schema, table, and watermark column names must match `^[A-Za-z_][A-Za-z0-9_]*$`. The pipeline filters out metadata rows that do not meet this rule because SQL identifiers cannot be safely passed as ordinary query parameters. Review skipped rows in the control table rather than silently leaving them inactive.
 
-Review these before deployment:
+## Configure in Azure Data Factory
 
-- PostgreSQL server, port, database, authentication, and SSL mode in `linkedService/ls_PostgreSql.json`.
-- Storage account URL and authentication in `linkedService/AzureDataLakeStorage1.json`.
-- Self-hosted IR registration and machine availability.
-- Control-table metadata and the `update_watermark` database function.
+1. Import/publish the ADF JSON resources from this repository's `adf-dev` branch.
+2. Register and start the self-hosted Integration Runtime on a machine that can reach PostgreSQL.
+3. Configure and test `ls_PostgreSql`. Set the actual PostgreSQL host, port, database, username, SSL mode, and credential. `localhost` works only when PostgreSQL runs on the IR machine.
+4. Configure and test `AzureDataLakeStorage1` using the preferred managed identity or Key Vault-backed authentication.
+5. Confirm the ADLS Gen2 account has hierarchical namespace enabled and a filesystem named `bronze`.
+6. Grant the Data Factory managed identity (or configured storage identity) write/create permissions on the filesystem and required directory ACLs.
+7. Create/verify the control table and `update_watermark` function in PostgreSQL.
+8. Add one or two active metadata rows first. Confirm the source watermark columns are timestamp-compatible and indexed.
+9. Debug the pipeline, inspect each activity's input/output, verify Parquet files and row counts, and confirm the watermark equals the captured upper bound.
+10. Increase the active table set and tune ForEach `batchCount` only after the initial test succeeds.
 
-The current PostgreSQL linked service uses `localhost`. This is valid only when PostgreSQL is reachable as localhost **from the self-hosted IR host**; otherwise, replace it with the database host name or private IP.
+## Required ADF configuration checklist
 
-ADF-exported `encryptedCredential` values are factory/environment-specific. Reconfigure linked-service credentials in the target Data Factory rather than assuming exported encrypted values are portable.
+- **Self-hosted IR:** Online status; PostgreSQL host/port reachable from its machine; outbound connectivity to Azure services.
+- **PostgreSQL linked service:** Connection test succeeds; credentials configured in ADF, not committed in Git.
+- **ADLS linked service:** Connection test succeeds; identity has Storage Blob Data Contributor (or appropriately scoped ACLs).
+- **Datasets:** PostgreSQL dataset references `ls_PostgreSql`; Parquet dataset references `AzureDataLakeStorage1` and uses the `p_folder_path` parameter.
+- **Control table:** Correct columns, valid identifiers, unique `table_id`, valid timestamp values, and a working update function.
+- **Pipeline:** `Get_Active_Tables.firstRowOnly = false`; ForEach batch count initially kept low; Copy and watermark activities publish successfully.
+- **Git mode:** Work on `adf-dev`; validate and publish through ADF collaboration/publish workflow appropriate to your factory.
 
-## Operational safeguards
+## Important correctness limitations
 
-- Active-table discovery explicitly returns the full Lookup result set.
-- Table copies run with a bounded concurrency of four; tune this against PostgreSQL and IR capacity.
-- Copy and lookup activities have retry policies for transient failures.
-- Watermarks advance only after a successful copy.
-- Watermark advancement uses the maximum timestamp extracted, not simply the pipeline trigger time.
-- Type conversion disallows silent data truncation.
+- This implementation captures the upper timestamp before copying, so rows committed later with a timestamp greater than that captured value are picked up on a later run.
+- A plain timestamp watermark can still miss late-arriving rows whose timestamp is less than or equal to an already committed watermark, and it cannot reliably capture updates that do not change the watermark column. For those workloads, use a lookback/overlap window with downstream deduplication, a composite key such as (updated_at, primary_key), or PostgreSQL CDC/logical replication.
+- A timestamp-only watermark is not a substitute for a consistent database snapshot. If source rows can be updated/deleted during extraction, define the required consistency semantics and consider CDC.
+- Run-specific folders reduce cross-run file collisions, but a downstream promotion/deduplication strategy is still required before treating Bronze as a curated, exactly-once dataset.
+- Validate schema compatibility for each source table. The current Parquet dataset has a static schema; for heterogeneous tables, use a schema-flexible sink strategy or separate sink datasets as appropriate.
 
-> **Important:** A timestamp watermark is appropriate only when the source column reliably represents inserts/updates. Late-arriving rows with timestamps older than an already committed watermark can still be missed. For production CDC or mutable source tables, consider a source-side change sequence, overlap window plus deduplication, or a CDC-based design.
+## Security and deployment notes
 
-## Deploy and validate
+- Do not commit passwords, access keys, tokens, or portable assumptions about exported `encryptedCredential` values. Configure credentials in the target factory and prefer managed identity/Key Vault.
+- Review the linked-service exports before publishing. Values such as storage account URL, database host, and Integration Runtime reference are environment-specific.
+- The current PostgreSQL linked service uses `localhost`; update it if PostgreSQL is hosted elsewhere from the self-hosted IR machine.
 
-1. Configure and start the self-hosted Integration Runtime.
-2. Configure both linked services in ADF and test their connections.
-3. Create the PostgreSQL control table and `update_watermark` function using your database deployment scripts.
-4. Confirm that active metadata rows contain valid schemas, table names, watermark columns, timestamps, and target folders.
-5. Confirm the ADF identity can write to the ADLS `bronze` filesystem.
-6. Import or publish the ADF resources from this branch.
-7. Run the pipeline with a small active-table set first.
-8. Verify Parquet output, row counts, pipeline activity status, and watermark values before enabling the full workload.
+## Troubleshooting
 
-## Failure handling and troubleshooting
-
-| Symptom | What to check |
+| Symptom | Check |
 |---|---|
-| PostgreSQL connection failure | Self-hosted IR status, network route, firewall, host name, port, credentials, SSL mode |
-| Lookup returns only one table | Ensure `firstRowOnly` is `false` on `Get_Active_Tables` |
-| Copy query fails | Validate metadata identifiers and the watermark column data type |
-| ADLS authorization failure | Storage URL, filesystem name, managed identity/RBAC or ACL permissions |
-| Watermark does not advance | Confirm Copy succeeded and the PostgreSQL update function is valid |
-| No files are written | Check whether rows exist inside the configured watermark window and inspect the dynamic target folder |
-
-## Security note
-
-This repository contains ADF resource definitions. Treat linked-service exports as environment-specific configuration. Store secrets in Azure Key Vault or supported secure linked-service authentication, restrict repository access, and never add plaintext credentials or live connection strings to commits.
+| Lookup returns one row | Set `firstRowOnly` to `false` |
+| No table is processed | Check `is_active` and identifier validation rules |
+| Capture lookup fails | Check table/column names, permissions, and timestamp type |
+| Copy fails | Inspect generated query, source connectivity, schema and Parquet type compatibility |
+| ADLS authorization failure | Storage identity, RBAC role, filesystem and directory ACLs |
+| Watermark does not advance | Copy must succeed; verify `update_watermark` function and captured upper-bound output |
+| Rows appear late | Use an overlap/deduplication or CDC strategy |
