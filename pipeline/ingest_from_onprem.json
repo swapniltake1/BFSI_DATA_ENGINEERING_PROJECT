@@ -1,7 +1,7 @@
 {
 	"name": "ingest_from_onprem",
 	"properties": {
-		"description": "Metadata-driven incremental ingestion from on-premises PostgreSQL to the ADLS Gen2 Bronze layer. Active tables are discovered from the ETL control table, copied in parallel, and watermarks are advanced only after a successful copy.",
+		"description": "Metadata-driven ingestion from on-premises PostgreSQL to ADLS Gen2 Bronze. Routes FULL_LOAD and watermark-bounded INCREMENTAL tables using validated metadata; advances incremental watermarks only after a successful copy.",
 		"activities": [
 			{
 				"name": "Get_Active_Tables",
@@ -18,7 +18,7 @@
 				"typeProperties": {
 					"source": {
 						"type": "PostgreSqlV2Source",
-						"query": "SELECT\n    table_id,\n    source_schema,\n    source_table,\n    load_type,\n    watermark_column,\n    last_watermark,\n    target_folder\nFROM public.etl_control_table\nWHERE is_active = TRUE\nAND source_schema IS NOT NULL\nAND source_table IS NOT NULL\nAND (\n    UPPER(load_type) = 'FULL_LOAD'\n    OR (\n        UPPER(load_type) = 'INCREMENTAL'\n        AND watermark_column IS NOT NULL\n        AND last_watermark IS NOT NULL\n    )\n)\nORDER BY table_id;",
+						"query": "SELECT\n    table_id,\n    source_schema,\n    source_table,\n    load_type,\n    watermark_column,\n    last_watermark,\n    target_folder\nFROM public.etl_control_table\nWHERE is_active = TRUE\n  AND source_schema ~ '^[A-Za-z_][A-Za-z0-9_]*$'\n  AND source_table ~ '^[A-Za-z_][A-Za-z0-9_]*$'\n  AND (\n      UPPER(load_type) = 'FULL_LOAD'\n      OR (\n          UPPER(load_type) = 'INCREMENTAL'\n          AND watermark_column ~ '^[A-Za-z_][A-Za-z0-9_]*$'\n          AND last_watermark IS NOT NULL\n          AND BTRIM(last_watermark) <> ''\n      )\n  )\nORDER BY table_id;",
 						"queryTimeout": "02:00:00"
 					},
 					"dataset": {
@@ -49,130 +49,207 @@
 					"batchCount": 1,
 					"activities": [
 						{
-							"name": "Capture_Upper_Watermark",
-							"type": "Lookup",
+							"name": "Route_By_Load_Type",
+							"type": "IfCondition",
 							"dependsOn": [],
-							"policy": {
-								"timeout": "0.12:00:00",
-								"retry": 2,
-								"retryIntervalInSeconds": 60,
-								"secureOutput": false,
-								"secureInput": false
-							},
 							"userProperties": [],
 							"typeProperties": {
-								"source": {
-									"type": "PostgreSqlV2Source",
-									"query": {
-										"value": "@concat('SELECT COALESCE(MAX(\"', item().watermark_column, '\")::text, ''', string(item().last_watermark), ''') AS upper_watermark FROM \"', item().source_schema, '\".\"', item().source_table, '\" WHERE \"', item().watermark_column, '\" > ''', string(item().last_watermark), '''::timestamp AND \"', item().watermark_column, '\" <= ''', pipeline().TriggerTime, '''::timestamp')",
-										"type": "Expression"
-									},
-									"queryTimeout": "02:00:00"
+								"expression": {
+									"value": "@equals(toUpper(item().load_type), 'FULL_LOAD')",
+									"type": "Expression"
 								},
-								"dataset": {
-									"referenceName": "PostgreSqlTable1",
-									"type": "DatasetReference"
+								"ifTrue": {
+									"activities": [
+										{
+											"name": "Copy_Full_Load_to_Bronze",
+											"type": "Copy",
+											"dependsOn": [],
+											"policy": {
+												"timeout": "0.12:00:00",
+												"retry": 2,
+												"retryIntervalInSeconds": 60,
+												"secureOutput": false,
+												"secureInput": false
+											},
+											"userProperties": [],
+											"typeProperties": {
+												"source": {
+													"type": "PostgreSqlV2Source",
+													"query": {
+														"value": "@concat('SELECT * FROM \"', item().source_schema, '\".\"', item().source_table, '\"')",
+														"type": "Expression"
+													},
+													"queryTimeout": "02:00:00"
+												},
+												"sink": {
+													"type": "ParquetSink",
+													"storeSettings": {
+														"type": "AzureBlobFSWriteSettings",
+														"copyBehavior": "FlattenHierarchy"
+													},
+													"formatSettings": {
+														"type": "ParquetWriteSettings"
+													}
+												},
+												"enableStaging": false,
+												"translator": {
+													"type": "TabularTranslator",
+													"typeConversion": true,
+													"typeConversionSettings": {
+														"allowDataTruncation": false,
+														"treatBooleanAsNumber": false
+													}
+												}
+											},
+											"inputs": [
+												{
+													"referenceName": "PostgreSqlTable1",
+													"type": "DatasetReference"
+												}
+											],
+											"outputs": [
+												{
+													"referenceName": "Parquet01",
+													"type": "DatasetReference",
+													"parameters": {
+														"p_folder_path": "@{item().target_folder}/run_id=@{pipeline().RunId}/year=@{formatDateTime(pipeline().TriggerTime,'yyyy')}/month=@{formatDateTime(pipeline().TriggerTime,'MM')}/day=@{formatDateTime(pipeline().TriggerTime,'dd')}"
+													}
+												}
+											]
+										}
+									]
 								},
-								"firstRowOnly": true
-							}
-						},
-						{
-							"name": "Copy_Table_to_Bronze",
-							"type": "Copy",
-							"dependsOn": [
-								{
-									"activity": "Capture_Upper_Watermark",
-									"dependencyConditions": [
-										"Succeeded"
+								"ifFalse": {
+									"activities": [
+										{
+											"name": "Capture_Upper_Watermark",
+											"type": "Lookup",
+											"dependsOn": [],
+											"policy": {
+												"timeout": "0.12:00:00",
+												"retry": 2,
+												"retryIntervalInSeconds": 60,
+												"secureOutput": false,
+												"secureInput": false
+											},
+											"userProperties": [],
+											"typeProperties": {
+												"source": {
+													"type": "PostgreSqlV2Source",
+													"query": {
+														"value": "@concat('SELECT COALESCE(MAX(\"', item().watermark_column, '\")::text, ''', string(item().last_watermark), ''') AS upper_watermark FROM \"', item().source_schema, '\".\"', item().source_table, '\" WHERE \"', item().watermark_column, '\" > ''', string(item().last_watermark), '''::timestamp AND \"', item().watermark_column, '\" <= ''', pipeline().TriggerTime, '''::timestamp')",
+														"type": "Expression"
+													},
+													"queryTimeout": "02:00:00"
+												},
+												"dataset": {
+													"referenceName": "PostgreSqlTable1",
+													"type": "DatasetReference"
+												},
+												"firstRowOnly": true
+											}
+										},
+										{
+											"name": "Copy_Table_to_Bronze",
+											"type": "Copy",
+											"dependsOn": [
+												{
+													"activity": "Capture_Upper_Watermark",
+													"dependencyConditions": [
+														"Succeeded"
+													]
+												}
+											],
+											"policy": {
+												"timeout": "0.12:00:00",
+												"retry": 2,
+												"retryIntervalInSeconds": 60,
+												"secureOutput": false,
+												"secureInput": false
+											},
+											"userProperties": [],
+											"typeProperties": {
+												"source": {
+													"type": "PostgreSqlV2Source",
+													"query": {
+														"value": "@concat('SELECT * FROM \"', item().source_schema, '\".\"', item().source_table, '\" WHERE \"', item().watermark_column, '\" > ''', string(item().last_watermark), '''::timestamp AND \"', item().watermark_column, '\" <= ''', activity('Capture_Upper_Watermark').output.firstRow.upper_watermark, '''::timestamp')",
+														"type": "Expression"
+													},
+													"queryTimeout": "02:00:00"
+												},
+												"sink": {
+													"type": "ParquetSink",
+													"storeSettings": {
+														"type": "AzureBlobFSWriteSettings",
+														"copyBehavior": "FlattenHierarchy"
+													},
+													"formatSettings": {
+														"type": "ParquetWriteSettings"
+													}
+												},
+												"enableStaging": false,
+												"translator": {
+													"type": "TabularTranslator",
+													"typeConversion": true,
+													"typeConversionSettings": {
+														"allowDataTruncation": false,
+														"treatBooleanAsNumber": false
+													}
+												}
+											},
+											"inputs": [
+												{
+													"referenceName": "PostgreSqlTable1",
+													"type": "DatasetReference"
+												}
+											],
+											"outputs": [
+												{
+													"referenceName": "Parquet01",
+													"type": "DatasetReference",
+													"parameters": {
+														"p_folder_path": "@{item().target_folder}/run_id=@{pipeline().RunId}/year=@{formatDateTime(pipeline().TriggerTime,'yyyy')}/month=@{formatDateTime(pipeline().TriggerTime,'MM')}/day=@{formatDateTime(pipeline().TriggerTime,'dd')}"
+													}
+												}
+											]
+										},
+										{
+											"name": "Update_Watermark",
+											"type": "Lookup",
+											"dependsOn": [
+												{
+													"activity": "Copy_Table_to_Bronze",
+													"dependencyConditions": [
+														"Succeeded"
+													]
+												}
+											],
+											"policy": {
+												"timeout": "0.12:00:00",
+												"retry": 2,
+												"retryIntervalInSeconds": 60,
+												"secureOutput": false,
+												"secureInput": false
+											},
+											"userProperties": [],
+											"typeProperties": {
+												"source": {
+													"type": "PostgreSqlV2Source",
+													"query": {
+														"value": "@concat('SELECT public.update_watermark(', string(item().table_id), ', ''', string(activity('Capture_Upper_Watermark').output.firstRow.upper_watermark), '''::timestamp) AS updated_table_id')",
+														"type": "Expression"
+													},
+													"queryTimeout": "02:00:00"
+												},
+												"dataset": {
+													"referenceName": "PostgreSqlTable1",
+													"type": "DatasetReference"
+												},
+												"firstRowOnly": true
+											}
+										}
 									]
 								}
-							],
-							"policy": {
-								"timeout": "0.12:00:00",
-								"retry": 2,
-								"retryIntervalInSeconds": 60,
-								"secureOutput": false,
-								"secureInput": false
-							},
-							"userProperties": [],
-							"typeProperties": {
-								"source": {
-									"type": "PostgreSqlV2Source",
-									"query": {
-										"value": "@concat('SELECT * FROM \"', item().source_schema, '\".\"', item().source_table, '\" WHERE \"', item().watermark_column, '\" > ''', string(item().last_watermark), '''::timestamp AND \"', item().watermark_column, '\" <= ''', activity('Capture_Upper_Watermark').output.firstRow.upper_watermark, '''::timestamp')",
-										"type": "Expression"
-									},
-									"queryTimeout": "02:00:00"
-								},
-								"sink": {
-									"type": "ParquetSink",
-									"storeSettings": {
-										"type": "AzureBlobFSWriteSettings",
-										"copyBehavior": "FlattenHierarchy"
-									},
-									"formatSettings": {
-										"type": "ParquetWriteSettings"
-									}
-								},
-								"enableStaging": false,
-								"translator": {
-									"type": "TabularTranslator",
-									"typeConversion": true,
-									"typeConversionSettings": {
-										"allowDataTruncation": false,
-										"treatBooleanAsNumber": false
-									}
-								}
-							},
-							"inputs": [
-								{
-									"referenceName": "PostgreSqlTable1",
-									"type": "DatasetReference"
-								}
-							],
-							"outputs": [
-								{
-									"referenceName": "Parquet01",
-									"type": "DatasetReference",
-									"parameters": {
-										"p_folder_path": "@{item().target_folder}/run_id=@{pipeline().RunId}/year=@{formatDateTime(pipeline().TriggerTime,'yyyy')}/month=@{formatDateTime(pipeline().TriggerTime,'MM')}/day=@{formatDateTime(pipeline().TriggerTime,'dd')}"
-									}
-								}
-							]
-						},
-						{
-							"name": "Update_Watermark",
-							"type": "Lookup",
-							"dependsOn": [
-								{
-									"activity": "Copy_Table_to_Bronze",
-									"dependencyConditions": [
-										"Succeeded"
-									]
-								}
-							],
-							"policy": {
-								"timeout": "0.12:00:00",
-								"retry": 2,
-								"retryIntervalInSeconds": 60,
-								"secureOutput": false,
-								"secureInput": false
-							},
-							"userProperties": [],
-							"typeProperties": {
-								"source": {
-									"type": "PostgreSqlV2Source",
-									"query": {
-										"value": "@concat(\n    'SELECT MAX(\"',\n    item().watermark_column,\n    '\") AS upper_watermark FROM \"',\n    item().source_schema,\n    '\".\"',\n    item().source_table,\n    '\"'\n)",
-										"type": "Expression"
-									},
-									"queryTimeout": "02:00:00"
-								},
-								"dataset": {
-									"referenceName": "PostgreSqlTable1",
-									"type": "DatasetReference"
-								},
-								"firstRowOnly": true
 							}
 						}
 					]
