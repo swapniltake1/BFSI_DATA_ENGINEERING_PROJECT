@@ -33,9 +33,9 @@ flowchart LR
 
 ## Pipeline execution
 
-1. `Get_Active_Tables` reads enabled metadata rows from `public.etl_control_table`.
-2. `Loop_BFSI_Tables` processes up to four tables concurrently.
-3. `Capture_Upper_Watermark` reads the source table's maximum eligible watermark before the copy begins. The value is fixed for that table's run.
+1. `Get_Active_Tables` reads enabled metadata rows from `public.etl_control_table`. It rejects invalid schema/table identifiers and incremental rows with blank or invalid watermark-column names or blank watermarks.
+2. `Loop_BFSI_Tables` processes one table at a time (`batchCount: 1`) to simplify initial validation and avoid unnecessary source-system load.
+3. `Route_By_Load_Type` sends `FULL_LOAD` rows to `Copy_Full_Load_to_Bronze`; `INCREMENTAL` rows follow the watermark path. `Capture_Upper_Watermark` reads the source table's maximum eligible watermark before the copy begins. The value is fixed for that table's run.
 4. `Copy_Table_to_Bronze` extracts only rows in the bounded interval `last_watermark < watermark_column <= captured_upper_watermark`.
 5. Data is written to a run-specific folder under the `bronze` filesystem, partitioned by trigger date.
 6. `Update_Watermark` commits the same captured upper bound only after Copy succeeds. It does not re-query MAX after the copy.
@@ -109,7 +109,7 @@ The function must update only the matching metadata row. Keep the function trans
 |---|---|
 | Lookup returns one row | Set `firstRowOnly` to `false` |
 | No table is processed | Check `is_active`, supported `load_type`, required incremental metadata, and identifier validation rules |
-| Capture lookup fails | Check table/column names, permissions, and timestamp type |
+| Capture lookup fails | Check the generated query and metadata; blank watermark identifiers are filtered by the Lookup query. Confirm the source watermark column is timestamp-compatible and permissions are granted |
 | Copy fails | Inspect generated query, source connectivity, schema and Parquet type compatibility |
 | ADLS authorization failure | Storage identity, RBAC role, filesystem and directory ACLs |
 | Watermark does not advance | Copy must succeed; verify `update_watermark` function and captured upper-bound output |
