@@ -37,7 +37,7 @@ flowchart LR
 2. `Loop_BFSI_Tables` processes one table at a time (`batchCount: 1`) to simplify initial validation and avoid unnecessary source-system load.
 3. `Route_By_Load_Type` sends `FULL_LOAD` rows to `Copy_Full_Load_to_Bronze`; `INCREMENTAL` rows follow the watermark path. `Capture_Upper_Watermark` reads the source table's maximum eligible watermark before the copy begins. The value is fixed for that table's run.
 4. `Copy_Table_to_Bronze` extracts only rows in the bounded interval `last_watermark < watermark_column <= captured_upper_watermark`.
-5. Data is written to a run-specific folder under the `bronze` filesystem, partitioned by trigger date.
+5. Data is written to a standardized run-specific folder under the `bronze` filesystem: `source_system=postgresql/schema=<schema>/table=<table>/ingestion_date=<yyyy-MM-dd>/run_id=<pipeline_run_id>/`. This separates source systems, schemas, tables, ingestion dates, and individual pipeline runs.
 6. `Update_Watermark` commits the same captured upper bound only after Copy succeeds. It does not re-query MAX after the copy.
 
 This avoids the race in which a post-copy MAX query could see rows that were not included in the copy. If no eligible rows exist, the captured upper bound equals the previous watermark and the update is a no-op.
@@ -78,6 +78,26 @@ The function must update only the matching metadata row. Keep the function trans
 8. Add one or two active metadata rows first. Use `FULL_LOAD` for tables without a reliable change timestamp. For `INCREMENTAL`, confirm the watermark column is timestamp-compatible, reliably changes for new/updated rows, and is indexed.
 9. Debug the pipeline, inspect each activity's input/output, verify Parquet files and row counts, and confirm the watermark equals the captured upper bound.
 10. Increase the active table set and tune ForEach `batchCount` only after the initial test succeeds.
+
+## Bronze folder and file conventions
+
+Use the following layout for every source table:
+
+```text
+bronze/
+└── source_system=postgresql/
+    └── schema=bfsi_practice/
+        └── table=customers/
+            └── ingestion_date=2026-12-18/
+                └── run_id=<pipeline_run_id>/
+                    └── part-*.snappy.parquet
+```
+
+- **Format:** Parquet with Snappy compression.
+- **Isolation:** Every pipeline execution writes to a unique `run_id` directory; do not overwrite prior runs.
+- **Partitioning:** Keep ingestion date and run ID in the directory path. Do not partition by high-cardinality customer or transaction identifiers.
+- **Naming:** Preserve source column names and types in Bronze; apply business transformations in Silver.
+- **Metadata:** The pipeline derives source-system, schema, table, date, and run folders from the current ForEach item and pipeline run context.
 
 ## Required ADF configuration checklist
 
