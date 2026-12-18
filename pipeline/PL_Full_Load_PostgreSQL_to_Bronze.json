@@ -1,0 +1,118 @@
+{
+  "name": "PL_Full_Load_PostgreSQL_to_Bronze",
+  "properties": {
+    "description": "Loads active FULL_LOAD tables from on-premises PostgreSQL into the ADLS Gen2 Bronze layer.",
+    "activities": [
+      {
+        "name": "Get_Active_Tables",
+        "type": "Lookup",
+        "dependsOn": [],
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "source": {
+            "type": "PostgreSqlV2Source",
+            "query": "SELECT table_id, source_schema, source_table, load_type, watermark_column, last_watermark, target_folder\nFROM public.etl_control_table\nWHERE is_active = TRUE\n  AND source_schema ~ '^[A-Za-z_][A-Za-z0-9_]*$'\n  AND source_table ~ '^[A-Za-z_][A-Za-z0-9_]*$'\n  AND UPPER(load_type) = 'FULL_LOAD'\nORDER BY table_id;",
+            "queryTimeout": "02:00:00"
+          },
+          "dataset": {
+            "referenceName": "PostgreSqlTable1",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": false
+        }
+      },
+      {
+        "name": "Loop_BFSI_Tables",
+        "type": "ForEach",
+        "dependsOn": [
+          {
+            "activity": "Get_Active_Tables",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "userProperties": [],
+        "typeProperties": {
+          "items": {
+            "value": "@activity('Get_Active_Tables').output.value",
+            "type": "Expression"
+          },
+          "isSequential": true,
+          "batchCount": 1,
+          "activities": [
+            {
+              "name": "Copy_Full_Load_to_Bronze",
+              "type": "Copy",
+              "dependsOn": [],
+              "policy": {
+                "timeout": "0.12:00:00",
+                "retry": 2,
+                "retryIntervalInSeconds": 60,
+                "secureOutput": false,
+                "secureInput": false
+              },
+              "userProperties": [],
+              "typeProperties": {
+                "source": {
+                  "type": "PostgreSqlV2Source",
+                  "query": {
+                    "value": "@concat('SELECT * FROM \"', item().source_schema, '\".\"', item().source_table, '\"')",
+                    "type": "Expression"
+                  },
+                  "queryTimeout": "02:00:00"
+                },
+                "sink": {
+                  "type": "ParquetSink",
+                  "storeSettings": {
+                    "type": "AzureBlobFSWriteSettings",
+                    "copyBehavior": "FlattenHierarchy"
+                  },
+                  "formatSettings": {
+                    "type": "ParquetWriteSettings"
+                  }
+                },
+                "enableStaging": false,
+                "translator": {
+                  "type": "TabularTranslator",
+                  "typeConversion": true,
+                  "typeConversionSettings": {
+                    "allowDataTruncation": false,
+                    "treatBooleanAsNumber": false
+                  }
+                }
+              },
+              "inputs": [
+                {
+                  "referenceName": "PostgreSqlTable1",
+                  "type": "DatasetReference"
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "Parquet01",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "p_folder_path": "source_system=postgresql/schema=@{item().source_schema}/table=@{item().source_table}/ingestion_date=@{formatDateTime(pipeline().TriggerTime,'yyyy-MM-dd')}/run_id=@{pipeline().RunId}"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "annotations": [
+      "PostgreSQL",
+      "Full Load",
+      "Bronze"
+    ]
+  }
+}
