@@ -92,7 +92,7 @@ The function must update only the matching metadata row. Keep the function trans
 - A plain timestamp watermark can still miss late-arriving rows whose timestamp is less than or equal to an already committed watermark, and it cannot reliably capture updates that do not change the watermark column. For those workloads, use a lookback/overlap window with downstream deduplication, a composite key such as (updated_at, primary_key), or PostgreSQL CDC/logical replication.
 - A timestamp-only watermark is not a substitute for a consistent database snapshot. If source rows can be updated/deleted during extraction, define the required consistency semantics and consider CDC.
 - Run-specific folders reduce cross-run file collisions, but a downstream promotion/deduplication strategy is still required before treating Bronze as a curated, exactly-once dataset.
-- Validate schema compatibility for each source table. The current Parquet dataset has a static schema; for heterogeneous tables, use a schema-flexible sink strategy or separate sink datasets as appropriate.
+- The Parquet sink dataset schema is left empty so Copy can derive the source columns for different tables. Validate the output schema and data types for each source table; introduce explicit mappings or separate sink datasets if individual tables require special type handling.
 
 ## Security and deployment notes
 
