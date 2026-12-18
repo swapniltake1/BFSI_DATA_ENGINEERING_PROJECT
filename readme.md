@@ -1,136 +1,112 @@
-# BFSI Data Engineering – On-Premises PostgreSQL to ADLS Gen2
+# BFSI Data Engineering — PostgreSQL to ADLS Gen2
 
-A metadata-driven Azure Data Factory (ADF) ingestion framework that supports both full and watermark-based incremental extraction from on-premises PostgreSQL and lands Parquet files in the ADLS Gen2 Bronze layer.
+A metadata-driven Azure Data Factory ingestion framework for an on-premises PostgreSQL BFSI practice database. The project separates initial ingestion, new-row ingestion, and update/delete change capture, landing immutable Parquet files in the ADLS Gen2 Bronze layer.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    PG[(On-prem PostgreSQL)] -->|Self-hosted IR| ADF[Azure Data Factory]
-    ADF --> L[Lookup active metadata]
-    L --> F[ForEach table]
-    F --> R{load_type}
-    R -->|FULL_LOAD| FC[Copy full table]
-    R -->|INCREMENTAL| U[Capture upper watermark]
-    U --> IC[Copy bounded watermark window]
-    IC --> W[Commit captured watermark]
-    FC --> B[Run-scoped Bronze folder]
-    IC --> B
-    W --> CT[(ETL control table)]
+    PG[(On-prem PostgreSQL)]
+    subgraph ADF[Azure Data Factory]
+      FULL[PL_Full_Load]
+      INC[PL_Incremental_Load]
+      CDC[PL_Change_Load]
+    end
+    PG --> FULL
+    PG --> INC
+    PG --> CDC
+    PG -. row triggers .-> LOG[(public.etl_change_log)]
+    LOG --> CDC
+    FULL --> BR[(ADLS Gen2 Bronze)]
+    INC --> BR
+    CDC --> BR
+    BR --> SILVER[Databricks Silver]
+    SILVER --> GOLD[Gold]
 ```
 
-## Repository structure
+## Pipelines
+
+| Pipeline | Responsibility | Source selection / state |
+|---|---|---|
+| `PL_Full_Load_PostgreSQL_to_Bronze` | Initial snapshot of configured tables | Active `FULL_LOAD` rows in `public.etl_control_table` |
+| `PL_Incremental_Load_PostgreSQL_to_Bronze` | Ingest new rows for configured tables | Timestamp watermark configured per active `INCREMENTAL` row |
+| `PL_Change_Load_PostgreSQL_to_Bronze` | Ingest updates and deletes, including tables without `updated_at` | PostgreSQL trigger log and `public.etl_change_control.last_change_id` |
+
+The third pipeline is trigger-based change tracking, not WAL/logical-replication CDC. INSERTs are intentionally not recorded by the trigger log; they remain the responsibility of the full/incremental ingestion paths. UPDATE and DELETE events are captured with the primary key, old row image, new row image (for updates), source table, operation, and timestamp.
+
+## Repository layout
 
 | Path | Purpose |
 |---|---|
-| `pipeline/ingest_from_onprem.json` | Metadata-driven FULL_LOAD and INCREMENTAL ingestion |
-| `dataset/PostgreSqlTable1.json` | PostgreSQL source/control-table dataset |
-| `dataset/Parquet01.json` | Parameterized Parquet sink |
-| `linkedService/ls_PostgreSql.json` | PostgreSQL via self-hosted IR |
-| `linkedService/AzureDataLakeStorage1.json` | ADLS Gen2 connectivity |
-| `integrationRuntime/integrationRuntime1.json` | Self-hosted IR definition |
-| `factory/swap-datafactory01.json` | Data Factory resource metadata |
+| `pipeline/PL_Full_Load_PostgreSQL_to_Bronze.json` | Full-load ADF pipeline |
+| `pipeline/PL_Incremental_Load_PostgreSQL_to_Bronze.json` | Timestamp-watermark incremental pipeline |
+| `pipeline/PL_Change_Load_PostgreSQL_to_Bronze.json` | Trigger change-log ingestion pipeline |
+| `sql/enable_postgresql_change_tracking.sql` | Creates change log/control tables, trigger function, watermark function, and table triggers |
+| `dataset/PostgreSqlTable1.json` | PostgreSQL source/control dataset |
+| `dataset/Parquet01.json` | Parameterized ADLS Gen2 Parquet sink |
+| `linkedService/ls_PostgreSql.json` | PostgreSQL linked service using self-hosted IR |
+| `linkedService/AzureDataLakeStorage1.json` | ADLS Gen2 linked service |
 
-## Pipeline execution
+## PostgreSQL change-tracking deployment
 
-1. `Get_Active_Tables` reads enabled metadata rows from `public.etl_control_table`. It rejects invalid schema/table identifiers and incremental rows with blank or invalid watermark-column names or blank watermarks.
-2. `Loop_BFSI_Tables` processes one table at a time (`batchCount: 1`) to simplify initial validation and avoid unnecessary source-system load.
-3. `Route_By_Load_Type` sends `FULL_LOAD` rows to `Copy_Full_Load_to_Bronze`; `INCREMENTAL` rows follow the watermark path. `Capture_Upper_Watermark` reads the source table's maximum eligible watermark before the copy begins. The value is fixed for that table's run.
-4. `Copy_Table_to_Bronze` extracts only rows in the bounded interval `last_watermark < watermark_column <= captured_upper_watermark`.
-5. Data is written to a standardized run-specific folder under the `bronze` filesystem: `source_system=postgresql/schema=<schema>/table=<table>/ingestion_date=<yyyy-MM-dd>/run_id=<pipeline_run_id>/`. This separates source systems, schemas, tables, ingestion dates, and individual pipeline runs.
-6. `Update_Watermark` commits the same captured upper bound only after Copy succeeds. It does not re-query MAX after the copy.
+1. Back up the database and review `sql/enable_postgresql_change_tracking.sql`.
+2. Run the script in the source database using a role with permission to create tables/functions/triggers in `public` and `bfsi_practice`.
+3. The script validates that every ordinary or partitioned source table in `bfsi_practice` has a primary key. It fails rather than silently enabling incomplete tracking. Add a stable primary key to any table reported by the script, then rerun it.
+4. The script creates `public.etl_change_log`, `public.etl_change_control`, and triggers on all eligible tables in `bfsi_practice`. It is safe to rerun: existing per-table triggers are replaced and the control watermark is preserved.
+5. Test with a transaction that updates one row and another that deletes a test row. Confirm the expected events in `public.etl_change_log`. Roll back test transactions if they should not become source data changes.
+6. Publish/import the ADF pipeline JSON and verify that the PostgreSQL linked service and ADLS linked service work in the target factory.
+7. Run `PL_Change_Load_PostgreSQL_to_Bronze`. It reads a fixed upper `change_id`, copies the bounded range, and advances the watermark only after Copy succeeds.
 
-This avoids the race in which a post-copy MAX query could see rows that were not included in the copy. If no eligible rows exist, the captured upper bound equals the previous watermark and the update is a no-op.
+The ADF pipeline is configured with concurrency 1 to prevent overlapping runs from racing the single change watermark. Do not manually reset `last_change_id` unless you intend to replay or skip events.
 
-## PostgreSQL metadata contract
+## Bronze layout
 
-The pipeline expects `public.etl_control_table` to contain:
-
-| Column | Expected purpose |
-|---|---|
-| `table_id` | Unique numeric ID |
-| `source_schema` | Source schema |
-| `source_table` | Source table |
-| `watermark_column` | Timestamp-compatible column |
-| `last_watermark` | Last successfully committed timestamp |
-| `target_folder` | Relative folder inside the `bronze` filesystem |
-| `is_active` | Enables/disables ingestion |
-
-It also expects a PostgreSQL function:
-
-```sql
-SELECT update_watermark(table_id, watermark_timestamp);
-```
-
-The function must update only the matching metadata row. Keep the function transactional and ensure `table_id` is unique.
-
-**Metadata identifier rules:** schema, table, and watermark column names must match `^[A-Za-z_][A-Za-z0-9_]*$`. The pipeline filters out metadata rows that do not meet this rule because SQL identifiers cannot be safely passed as ordinary query parameters. It also filters unsupported load types and incomplete incremental metadata. Review skipped rows in the control table rather than silently leaving them inactive.
-
-## Configure in Azure Data Factory
-
-1. Import/publish the ADF JSON resources from this repository's `adf-dev` branch.
-2. Register and start the self-hosted Integration Runtime on a machine that can reach PostgreSQL.
-3. Configure and test `ls_PostgreSql`. Set the actual PostgreSQL host, port, database, username, SSL mode, and credential. `localhost` works only when PostgreSQL runs on the IR machine.
-4. Configure and test `AzureDataLakeStorage1` using the preferred managed identity or Key Vault-backed authentication.
-5. Confirm the ADLS Gen2 account has hierarchical namespace enabled and a filesystem named `bronze`.
-6. Grant the Data Factory managed identity (or configured storage identity) write/create permissions on the filesystem and required directory ACLs.
-7. Create/verify the control table and `update_watermark` function in PostgreSQL.
-8. Add one or two active metadata rows first. Use `FULL_LOAD` for tables without a reliable change timestamp. For `INCREMENTAL`, confirm the watermark column is timestamp-compatible, reliably changes for new/updated rows, and is indexed.
-9. Debug the pipeline, inspect each activity's input/output, verify Parquet files and row counts, and confirm the watermark equals the captured upper bound.
-10. Increase the active table set and tune ForEach `batchCount` only after the initial test succeeds.
-
-## Bronze folder and file conventions
-
-Use the following layout for every source table:
+The existing full and timestamp-incremental pipelines use run-scoped paths under:
 
 ```text
 bronze/
 └── source_system=postgresql/
-    └── schema=bfsi_practice/
-        └── table=customers/
-            └── ingestion_date=2026-12-18/
+    └── schema=<source_schema>/
+        └── table=<source_table>/
+            └── ingestion_date=<yyyy-MM-dd>/
                 └── run_id=<pipeline_run_id>/
                     └── part-*.snappy.parquet
 ```
 
-- **Format:** Parquet with Snappy compression.
-- **Isolation:** Every pipeline execution writes to a unique `run_id` directory; do not overwrite prior runs.
-- **Partitioning:** Keep ingestion date and run ID in the directory path. Do not partition by high-cardinality customer or transaction identifiers.
-- **Naming:** Preserve source column names and types in Bronze; apply business transformations in Silver.
-- **Metadata:** The pipeline derives source-system, schema, table, date, and run folders from the current ForEach item and pipeline run context.
+The change pipeline writes the event stream under:
 
-## Required ADF configuration checklist
+```text
+bronze/
+└── source_system=postgresql/
+    └── table=etl_change_log/
+        └── ingestion_date=<yyyy-MM-dd>/
+            └── run_id=<pipeline_run_id>/
+                └── part-*.snappy.parquet
+```
 
-- **Self-hosted IR:** Online status; PostgreSQL host/port reachable from its machine; outbound connectivity to Azure services.
-- **PostgreSQL linked service:** Connection test succeeds; credentials configured in ADF, not committed in Git.
-- **ADLS linked service:** Connection test succeeds; identity has Storage Blob Data Contributor (or appropriately scoped ACLs).
-- **Datasets:** PostgreSQL dataset references `ls_PostgreSql`; Parquet dataset references `AzureDataLakeStorage1` and uses the `p_folder_path` parameter.
-- **Control table:** Correct columns, valid identifiers, unique `table_id`, `load_type` set to `FULL_LOAD` or `INCREMENTAL`; incremental rows require a valid watermark column, last watermark, and working update function.
-- **Pipeline:** `Get_Active_Tables.firstRowOnly = false`; ForEach batch count initially kept low; Copy and watermark activities publish successfully.
-- **Git mode:** Work on `adf-dev`; validate and publish through ADF collaboration/publish workflow appropriate to your factory.
+Bronze is append-oriented: each run writes to a unique folder. Do not overwrite earlier change-log files. In Silver, apply events in `change_id` order using `primary_key`; UPDATE events carry before/after images and DELETE events carry the deleted row image. Preserve the operation and change ID so downstream processing can be replayed and audited.
 
-## Important correctness limitations
+## Important operational considerations
 
-- This implementation captures the upper timestamp before copying, so rows committed later with a timestamp greater than that captured value are picked up on a later run.
-- A plain timestamp watermark can still miss late-arriving rows whose timestamp is less than or equal to an already committed watermark, and it cannot reliably capture updates that do not change the watermark column. For those workloads, use a lookback/overlap window with downstream deduplication, a composite key such as (updated_at, primary_key), or PostgreSQL CDC/logical replication.
-- A timestamp-only watermark is not a substitute for a consistent database snapshot. If source rows can be updated/deleted during extraction, define the required consistency semantics and consider CDC.
-- Run-specific folders reduce cross-run file collisions, but a downstream promotion/deduplication strategy is still required before treating Bronze as a curated, exactly-once dataset.
-- The Parquet sink dataset schema is left empty so Copy can derive the source columns for different tables. Validate the output schema and data types for each source table; introduce explicit mappings or separate sink datasets if individual tables require special type handling.
+- Trigger-based capture records changes only after the trigger is installed. It does not backfill historical updates/deletes.
+- The trigger log is written in the same transaction as the source UPDATE/DELETE. If the source transaction rolls back, its change-log row rolls back too.
+- Every tracked table must have a primary key. Composite primary keys are stored as a JSON object.
+- The source database role used by applications must not be able to disable or bypass triggers if complete capture is a requirement. Restrict DDL privileges and monitor trigger state.
+- Monitor the size and retention of `public.etl_change_log`; do not purge rows until they have been safely ingested and downstream replay/retention requirements are met.
+- The single watermark assumes one serialized ADF pipeline. For higher throughput, use partitioned checkpoints or a dedicated CDC platform.
+- This trigger design captures UPDATE and DELETE, while inserts remain handled by the other pipelines. If a table is not covered by a reliable insert watermark, configure it for periodic full/incremental reconciliation as appropriate.
+- The existing timestamp incremental pipeline depends on a reliable timestamp column. A timestamp column that does not change on every relevant write can miss updates; it is not a replacement for the trigger pipeline.
+- Run-scoped Bronze files are not a current-state table. Deduplication and upsert/delete application belong in Silver.
 
-## Security and deployment notes
+## ADF configuration checklist
 
-- Do not commit passwords, access keys, tokens, or portable assumptions about exported `encryptedCredential` values. Configure credentials in the target factory and prefer managed identity/Key Vault.
-- Review the linked-service exports before publishing. Values such as storage account URL, database host, and Integration Runtime reference are environment-specific.
-- The current PostgreSQL linked service uses `localhost`; update it if PostgreSQL is hosted elsewhere from the self-hosted IR machine.
+- Self-hosted Integration Runtime is online and can reach the PostgreSQL host/port.
+- `ls_PostgreSql` has valid credentials and points to the intended database.
+- `AzureDataLakeStorage1` uses managed identity or a securely managed credential and has write/create permissions on the `bronze` filesystem.
+- `PostgreSqlTable1` references the PostgreSQL linked service; `Parquet01` references ADLS and accepts `p_folder_path`.
+- The three pipeline JSON resources are imported/published into the intended factory.
+- Validate each pipeline with a small, controlled table set before enabling schedules.
 
-## Troubleshooting
+## Security
 
-| Symptom | Check |
-|---|---|
-| Lookup returns one row | Set `firstRowOnly` to `false` |
-| No table is processed | Check `is_active`, supported `load_type`, required incremental metadata, and identifier validation rules |
-| Capture lookup fails | Check the generated query and metadata; blank watermark identifiers are filtered by the Lookup query. Confirm the source watermark column is timestamp-compatible and permissions are granted |
-| Copy fails | Inspect generated query, source connectivity, schema and Parquet type compatibility |
-| ADLS authorization failure | Storage identity, RBAC role, filesystem and directory ACLs |
-| Watermark does not advance | Copy must succeed; verify `update_watermark` function and captured upper-bound output |
-| Rows appear late | Use an overlap/deduplication or CDC strategy |
+Do not commit passwords, access keys, tokens, or portable encrypted credentials. Prefer managed identity for ADLS and Key Vault-backed secrets for database credentials. Review environment-specific hostnames, storage account names, and Integration Runtime references before deployment.
