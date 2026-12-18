@@ -46,7 +46,7 @@
 						"type": "Expression"
 					},
 					"isSequential": false,
-					"batchCount": 4,
+					"batchCount": 1,
 					"activities": [
 						{
 							"name": "Capture_Upper_Watermark",
