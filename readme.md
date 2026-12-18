@@ -1,6 +1,6 @@
 # BFSI Data Engineering – On-Premises PostgreSQL to ADLS Gen2
 
-A metadata-driven Azure Data Factory (ADF) ingestion framework that incrementally extracts data from on-premises PostgreSQL and lands Parquet files in the ADLS Gen2 Bronze layer.
+A metadata-driven Azure Data Factory (ADF) ingestion framework that supports both full and watermark-based incremental extraction from on-premises PostgreSQL and lands Parquet files in the ADLS Gen2 Bronze layer.
 
 ## Architecture
 
@@ -9,10 +9,13 @@ flowchart LR
     PG[(On-prem PostgreSQL)] -->|Self-hosted IR| ADF[Azure Data Factory]
     ADF --> L[Lookup active metadata]
     L --> F[ForEach table]
-    F --> U[Capture upper watermark]
-    U --> C[Copy exact window: low < watermark <= high]
-    C --> V[Run-scoped Bronze folder]
-    C -->|Success only| W[Commit captured high watermark]
+    F --> R{load_type}
+    R -->|FULL_LOAD| FC[Copy full table]
+    R -->|INCREMENTAL| U[Capture upper watermark]
+    U --> IC[Copy bounded watermark window]
+    IC --> W[Commit captured watermark]
+    FC --> B[Run-scoped Bronze folder]
+    IC --> B
     W --> CT[(ETL control table)]
 ```
 
@@ -20,7 +23,7 @@ flowchart LR
 
 | Path | Purpose |
 |---|---|
-| `pipeline/ingest_from_onprem.json` | Metadata-driven incremental ingestion |
+| `pipeline/ingest_from_onprem.json` | Metadata-driven FULL_LOAD and INCREMENTAL ingestion |
 | `dataset/PostgreSqlTable1.json` | PostgreSQL source/control-table dataset |
 | `dataset/Parquet01.json` | Parameterized Parquet sink |
 | `linkedService/ls_PostgreSql.json` | PostgreSQL via self-hosted IR |
@@ -61,7 +64,7 @@ SELECT update_watermark(table_id, watermark_timestamp);
 
 The function must update only the matching metadata row. Keep the function transactional and ensure `table_id` is unique.
 
-**Metadata identifier rules:** schema, table, and watermark column names must match `^[A-Za-z_][A-Za-z0-9_]*$`. The pipeline filters out metadata rows that do not meet this rule because SQL identifiers cannot be safely passed as ordinary query parameters. Review skipped rows in the control table rather than silently leaving them inactive.
+**Metadata identifier rules:** schema, table, and watermark column names must match `^[A-Za-z_][A-Za-z0-9_]*$`. The pipeline filters out metadata rows that do not meet this rule because SQL identifiers cannot be safely passed as ordinary query parameters. It also filters unsupported load types and incomplete incremental metadata. Review skipped rows in the control table rather than silently leaving them inactive.
 
 ## Configure in Azure Data Factory
 
@@ -72,7 +75,7 @@ The function must update only the matching metadata row. Keep the function trans
 5. Confirm the ADLS Gen2 account has hierarchical namespace enabled and a filesystem named `bronze`.
 6. Grant the Data Factory managed identity (or configured storage identity) write/create permissions on the filesystem and required directory ACLs.
 7. Create/verify the control table and `update_watermark` function in PostgreSQL.
-8. Add one or two active metadata rows first. Confirm the source watermark columns are timestamp-compatible and indexed.
+8. Add one or two active metadata rows first. Use `FULL_LOAD` for tables without a reliable change timestamp. For `INCREMENTAL`, confirm the watermark column is timestamp-compatible, reliably changes for new/updated rows, and is indexed.
 9. Debug the pipeline, inspect each activity's input/output, verify Parquet files and row counts, and confirm the watermark equals the captured upper bound.
 10. Increase the active table set and tune ForEach `batchCount` only after the initial test succeeds.
 
@@ -82,7 +85,7 @@ The function must update only the matching metadata row. Keep the function trans
 - **PostgreSQL linked service:** Connection test succeeds; credentials configured in ADF, not committed in Git.
 - **ADLS linked service:** Connection test succeeds; identity has Storage Blob Data Contributor (or appropriately scoped ACLs).
 - **Datasets:** PostgreSQL dataset references `ls_PostgreSql`; Parquet dataset references `AzureDataLakeStorage1` and uses the `p_folder_path` parameter.
-- **Control table:** Correct columns, valid identifiers, unique `table_id`, valid timestamp values, and a working update function.
+- **Control table:** Correct columns, valid identifiers, unique `table_id`, `load_type` set to `FULL_LOAD` or `INCREMENTAL`; incremental rows require a valid watermark column, last watermark, and working update function.
 - **Pipeline:** `Get_Active_Tables.firstRowOnly = false`; ForEach batch count initially kept low; Copy and watermark activities publish successfully.
 - **Git mode:** Work on `adf-dev`; validate and publish through ADF collaboration/publish workflow appropriate to your factory.
 
@@ -105,7 +108,7 @@ The function must update only the matching metadata row. Keep the function trans
 | Symptom | Check |
 |---|---|
 | Lookup returns one row | Set `firstRowOnly` to `false` |
-| No table is processed | Check `is_active` and identifier validation rules |
+| No table is processed | Check `is_active`, supported `load_type`, required incremental metadata, and identifier validation rules |
 | Capture lookup fails | Check table/column names, permissions, and timestamp type |
 | Copy fails | Inspect generated query, source connectivity, schema and Parquet type compatibility |
 | ADLS authorization failure | Storage identity, RBAC role, filesystem and directory ACLs |
