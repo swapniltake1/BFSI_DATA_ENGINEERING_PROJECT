@@ -1,0 +1,172 @@
+{
+  "name": "PL_Change_Load_PostgreSQL_to_Bronze",
+  "properties": {
+    "description": "Captures PostgreSQL UPDATE and DELETE events from the centralized trigger-based change log and lands them in ADLS Gen2 Bronze. The change watermark advances only after a successful copy.",
+    "concurrency": 1,
+    "activities": [
+      {
+        "name": "Get_Change_State",
+        "type": "Lookup",
+        "dependsOn": [],
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "source": {
+            "type": "PostgreSqlV2Source",
+            "query": "SELECT last_change_id FROM public.etl_change_control WHERE control_name = 'bfsi_row_changes';",
+            "queryTimeout": "02:00:00"
+          },
+          "dataset": {
+            "referenceName": "PostgreSqlTable1",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "Capture_Upper_Change_Id",
+        "type": "Lookup",
+        "dependsOn": [
+          {
+            "activity": "Get_Change_State",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "source": {
+            "type": "PostgreSqlV2Source",
+            "query": "SELECT COALESCE(MAX(change_id), 0)::BIGINT AS upper_change_id FROM public.etl_change_log;",
+            "queryTimeout": "02:00:00"
+          },
+          "dataset": {
+            "referenceName": "PostgreSqlTable1",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "Copy_Change_Log_to_Bronze",
+        "type": "Copy",
+        "dependsOn": [
+          {
+            "activity": "Capture_Upper_Change_Id",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "source": {
+            "type": "PostgreSqlV2Source",
+            "query": {
+              "value": "@concat('SELECT change_id, source_schema, source_table, operation, primary_key, old_data, new_data, changed_at FROM public.etl_change_log WHERE change_id > ', string(activity('Get_Change_State').output.firstRow.last_change_id), ' AND change_id <= ', string(activity('Capture_Upper_Change_Id').output.firstRow.upper_change_id), ' ORDER BY change_id')",
+              "type": "Expression"
+            },
+            "queryTimeout": "02:00:00"
+          },
+          "sink": {
+            "type": "ParquetSink",
+            "storeSettings": {
+              "type": "AzureBlobFSWriteSettings",
+              "copyBehavior": "FlattenHierarchy"
+            },
+            "formatSettings": {
+              "type": "ParquetWriteSettings"
+            }
+          },
+          "enableStaging": false,
+          "translator": {
+            "type": "TabularTranslator",
+            "typeConversion": true,
+            "typeConversionSettings": {
+              "allowDataTruncation": false,
+              "treatBooleanAsNumber": false
+            }
+          }
+        },
+        "inputs": [
+          {
+            "referenceName": "PostgreSqlTable1",
+            "type": "DatasetReference"
+          }
+        ],
+        "outputs": [
+          {
+            "referenceName": "Parquet01",
+            "type": "DatasetReference",
+            "parameters": {
+              "p_folder_path": "source_system=postgresql/table=etl_change_log/ingestion_date=@{formatDateTime(pipeline().TriggerTime,'yyyy-MM-dd')}/run_id=@{pipeline().RunId}"
+            }
+          }
+        ]
+      },
+      {
+        "name": "Commit_Change_Watermark",
+        "type": "Lookup",
+        "dependsOn": [
+          {
+            "activity": "Copy_Change_Log_to_Bronze",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 2,
+          "retryIntervalInSeconds": 60,
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "source": {
+            "type": "PostgreSqlV2Source",
+            "query": {
+              "value": "@concat('SELECT public.update_bfsi_change_watermark(', string(activity('Capture_Upper_Change_Id').output.firstRow.upper_change_id), ') AS last_change_id')",
+              "type": "Expression"
+            },
+            "queryTimeout": "02:00:00"
+          },
+          "dataset": {
+            "referenceName": "PostgreSqlTable1",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": true
+        }
+      }
+    ],
+    "annotations": [
+      "PostgreSQL",
+      "Change Data Capture",
+      "Update",
+      "Delete",
+      "Bronze"
+    ]
+  }
+}
