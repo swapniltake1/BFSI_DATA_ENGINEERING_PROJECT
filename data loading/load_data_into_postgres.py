@@ -1,4 +1,4 @@
-"""Generate and load a fresh 50,000-row Indian BFSI practice dataset.
+"""Generate and load 50,000 rows per table in an Indian BFSI practice dataset.
 
 Install dependencies with: pip install -r requirements.txt
 Each run replaces only the dedicated ``bfsi_practice`` schema.
@@ -16,33 +16,35 @@ from dotenv import load_dotenv
 
 
 load_dotenv(Path(__file__).resolve().with_name(".env"))
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
-TOTAL_ROWS = 50_000
+ROWS_PER_TABLE = 50_000
 COUNTS = {
-	"branches": 100,
-	"customers": 5_000,
-	"employees": 300,
-	"products": 20,
-	"accounts": 8_000,
-	"transactions": 12_000,
-	"loans": 1_500,
-	"loan_payments": 3_000,
-	"cards": 3_000,
-	"card_transactions": 2_500,
-	"kyc_records": 5_000,
-	"beneficiaries": 1_000,
-	"channels": 8,
-	"merchants": 500,
-	"insurance_policies": 1_000,
-	"insurance_claims": 300,
-	"complaints": 500,
-	"credit_scores": 5_000,
-	"investments": 500,
-	"audit_logs": 300,
-	"payment_orders": 300,
-	"fixed_deposits": 172,
+	"branches": ROWS_PER_TABLE,
+	"customers": ROWS_PER_TABLE,
+	"employees": ROWS_PER_TABLE,
+	"products": ROWS_PER_TABLE,
+	"accounts": ROWS_PER_TABLE,
+	"transactions": ROWS_PER_TABLE,
+	"loans": ROWS_PER_TABLE,
+	"loan_payments": ROWS_PER_TABLE,
+	"cards": ROWS_PER_TABLE,
+	"card_transactions": ROWS_PER_TABLE,
+	"kyc_records": ROWS_PER_TABLE,
+	"beneficiaries": ROWS_PER_TABLE,
+	"channels": ROWS_PER_TABLE,
+	"merchants": ROWS_PER_TABLE,
+	"insurance_policies": ROWS_PER_TABLE,
+	"insurance_claims": ROWS_PER_TABLE,
+	"complaints": ROWS_PER_TABLE,
+	"credit_scores": ROWS_PER_TABLE,
+	"investments": ROWS_PER_TABLE,
+	"audit_logs": ROWS_PER_TABLE,
+	"payment_orders": ROWS_PER_TABLE,
+	"fixed_deposits": ROWS_PER_TABLE,
 }
+TOTAL_ROWS = sum(COUNTS.values())
 
 DDL = [
 	"CREATE TABLE branches (branch_id INTEGER PRIMARY KEY, branch_name TEXT, city TEXT, state TEXT, ifsc_code TEXT, opened_on DATE)",
@@ -79,8 +81,10 @@ def load_rows(cursor, table, columns, rows):
 
 
 def main():
-	if sum(COUNTS.values()) != TOTAL_ROWS:
-		raise ValueError("Configured table counts must total exactly 50,000.")
+	if any(count != ROWS_PER_TABLE for count in COUNTS.values()):
+		raise ValueError(
+			f"Every table must be configured for exactly {ROWS_PER_TABLE:,} rows."
+		)
 
 	fake = Faker("en_IN")
 	rng = random.Random()
@@ -135,7 +139,15 @@ def main():
 				for i in range(1, COUNTS["products"] + 1)
 			])
 			channel_names = ["Branch", "Mobile App", "Internet Banking", "ATM", "UPI", "IMPS", "NEFT", "RTGS"]
-			load_rows(cursor, "channels", ["channel_id", "channel_name"], [(i, name) for i, name in enumerate(channel_names, 1)])
+			load_rows(cursor, "channels", ["channel_id", "channel_name"], [
+				(
+					i,
+					channel_names[i - 1]
+					if i <= len(channel_names)
+					else f"{channel_names[(i - 1) % len(channel_names)]} {i}",
+				)
+				for i in range(1, COUNTS["channels"] + 1)
+			])
 			merchant_categories = ["Grocery", "Fuel", "Travel", "Dining", "Healthcare", "Retail", "Utilities"]
 			load_rows(cursor, "merchants", ["merchant_id", "merchant_name", "category", "city", "state"], [
 				(i, fake.company(), rng.choice(merchant_categories), *state_city())
@@ -235,14 +247,22 @@ def main():
 
 			cursor.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'bfsi_practice'")
 			tables = [row[0] for row in cursor.fetchall()]
-			total = 0
+			table_counts = {}
 			for table in tables:
 				cursor.execute(f"SELECT COUNT(*) FROM bfsi_practice.{table}")
-				total += cursor.fetchone()[0]
-			if len(tables) != len(COUNTS) or total != TOTAL_ROWS:
-				raise RuntimeError(f"Expected 22 tables and 50,000 rows; got {len(tables)} tables and {total} rows.")
+				table_counts[table] = cursor.fetchone()[0]
+			if len(tables) != len(COUNTS) or any(
+				table_counts.get(table) != ROWS_PER_TABLE for table in COUNTS
+			):
+				raise RuntimeError(
+					f"Expected {len(COUNTS)} tables with {ROWS_PER_TABLE:,} rows each; "
+					f"got counts: {table_counts}."
+				)
 
-	print(f"Loaded {TOTAL_ROWS:,} synthetic rows across {len(COUNTS)} tables in schema bfsi_practice.")
+	print(
+		f"Loaded {ROWS_PER_TABLE:,} synthetic rows in each of {len(COUNTS)} "
+		f"tables ({TOTAL_ROWS:,} total) in schema bfsi_practice."
+	)
 	print("Configure DB_HOST, DB_PORT, DB_NAME, DB_USER, and DB_PASSWORD environment variables to change the connection.")
 
 

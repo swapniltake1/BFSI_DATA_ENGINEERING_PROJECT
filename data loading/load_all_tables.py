@@ -1,7 +1,7 @@
-"""Append synthetic rows to the existing tables in ``bfsi_practice``.
+"""Append one daily batch of synthetic bank activity to ``bfsi_practice``.
 
 Install dependencies with: pip install -r requirements.txt
-This script does not create or drop databases, schemas, or tables.
+Creates only a daily-run tracking table; business tables are never created or replaced.
 """
 
 import os
@@ -17,32 +17,35 @@ from faker import Faker
 
 
 load_dotenv(Path(__file__).resolve().with_name(".env"))
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
+DAILY_BATCH_ROWS = 10_000
 COUNTS = {
-	"branches": 100,
-	"customers": 5_000,
-	"employees": 300,
-	"products": 20,
-	"accounts": 8_000,
-	"transactions": 12_000,
-	"loans": 1_500,
-	"loan_payments": 3_000,
-	"cards": 3_000,
-	"card_transactions": 2_500,
-	"kyc_records": 5_000,
-	"beneficiaries": 1_000,
-	"channels": 8,
-	"merchants": 500,
-	"insurance_policies": 1_000,
-	"insurance_claims": 300,
-	"complaints": 500,
-	"credit_scores": 5_000,
-	"investments": 500,
-	"audit_logs": 300,
+	"branches": 0,
+	"customers": 0,
+	"employees": 0,
+	"products": 0,
+	"accounts": 0,
+	"transactions": 7_000,
+	"loans": 0,
+	"loan_payments": 500,
+	"cards": 0,
+	"card_transactions": 2_000,
+	"kyc_records": 0,
+	"beneficiaries": 0,
+	"channels": 0,
+	"merchants": 0,
+	"insurance_policies": 0,
+	"insurance_claims": 0,
+	"complaints": 100,
+	"credit_scores": 0,
+	"investments": 0,
+	"audit_logs": 100,
 	"payment_orders": 300,
-	"fixed_deposits": 172,
+	"fixed_deposits": 0,
 }
+DAILY_RUNS_TABLE = "bfsi_practice.synthetic_daily_load_runs"
 
 PRIMARY_KEYS = {
 	"branches": "branch_id",
@@ -82,6 +85,18 @@ def load_rows(cursor, table, columns, rows):
 
 
 def main():
+	if sum(COUNTS.values()) != DAILY_BATCH_ROWS:
+		raise ValueError(
+			f"Daily table counts must total exactly {DAILY_BATCH_ROWS:,}."
+		)
+	missing_primary_keys = sorted(set(COUNTS) - set(PRIMARY_KEYS))
+	if missing_primary_keys:
+		raise ValueError(
+			"Missing primary key definitions for: "
+			+ ", ".join(missing_primary_keys)
+		)
+
+	run_date = datetime.now().date()
 	required_env = ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD")
 	missing_env = [name for name in required_env if not os.getenv(name)]
 	if missing_env:
@@ -116,7 +131,7 @@ def main():
 	today = fake.date_between(start_date="-10y", end_date="today")
 	rand_date = lambda: fake.date_between(start_date="-10y", end_date=today)
 	rand_time = lambda: datetime.combine(
-		rand_date(), time(rng.randrange(24), rng.randrange(60))
+		run_date, time(rng.randrange(24), rng.randrange(60))
 	)
 	pan = lambda: "".join(rng.choices(string.ascii_uppercase, k=5)) + str(
 		rng.randrange(10_000)
@@ -149,6 +164,22 @@ def main():
 
 			cursor.execute("SET search_path TO bfsi_practice")
 			cursor.execute("SELECT pg_advisory_xact_lock(462731, 1)")
+			cursor.execute(
+				f"CREATE TABLE IF NOT EXISTS {DAILY_RUNS_TABLE} ("
+				"load_date DATE PRIMARY KEY, "
+				"rows_inserted INTEGER NOT NULL, "
+				"completed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+			)
+			cursor.execute(
+				f"SELECT 1 FROM {DAILY_RUNS_TABLE} WHERE load_date = %s",
+				(run_date,),
+			)
+			if cursor.fetchone() is not None:
+				print(
+					f"A daily batch for {run_date.isoformat()} already exists; "
+					"skipping to avoid duplicates."
+				)
+				return
 
 			existing_ids = {}
 			first_ids = {}
@@ -182,6 +213,30 @@ def main():
 			for account_id, customer_id in cursor.fetchall():
 				account_customer[account_id] = customer_id
 				customer_accounts[customer_id].append(account_id)
+
+			beneficiaries_by_customer = defaultdict(list)
+			cursor.execute(
+				"SELECT beneficiary_id, customer_id "
+				"FROM bfsi_practice.beneficiaries"
+			)
+			for beneficiary_id, customer_id in cursor.fetchall():
+				beneficiaries_by_customer[customer_id].append(beneficiary_id)
+
+			required_reference_tables = (
+				"customers", "accounts", "cards", "loans", "channels",
+				"merchants", "employees", "beneficiaries",
+			)
+			empty_reference_tables = [
+				table for table in required_reference_tables
+				if not existing_ids[table]
+			]
+			if empty_reference_tables:
+				raise RuntimeError(
+					"Cannot generate daily banking activity because these "
+					"reference tables have no rows: "
+					+ ", ".join(empty_reference_tables)
+					+ ". Load the base dataset first."
+				)
 
 			rows = []
 			for branch_id in new_ids["branches"]:
@@ -355,7 +410,11 @@ def main():
 						transaction_id,
 						rng.choice(all_ids["accounts"]),
 						rand_time(),
-						rng.choice(["Credit", "Debit", "Transfer", "Fee"]),
+						rng.choices(
+							["Debit", "Credit", "Transfer", "Fee"],
+							weights=[50, 30, 18, 2],
+							k=1,
+						)[0],
 						money(10, 100_000),
 						rng.choice(all_ids["channels"]),
 						rng.choice(all_ids["merchants"]),
@@ -397,9 +456,13 @@ def main():
 					(
 						payment_id,
 						rng.choice(all_ids["loans"]),
-						rand_date(),
+						run_date,
 						money(1_000, 100_000),
-						rng.choice(["Paid", "Paid", "Pending", "Late"]),
+						rng.choices(
+							["Paid", "Pending", "Late"],
+							weights=[90, 5, 5],
+							k=1,
+						)[0],
 					)
 					for payment_id in new_ids["loan_payments"]
 				],
@@ -445,7 +508,11 @@ def main():
 						rng.choice(all_ids["merchants"]),
 						rand_time(),
 						money(50, 50_000),
-						rng.choice(["Approved", "Declined", "Reversed"]),
+						rng.choices(
+							["Approved", "Declined", "Reversed"],
+							weights=[94, 5, 1],
+							k=1,
+						)[0],
 					)
 					for card_transaction_id in new_ids["card_transactions"]
 				],
@@ -473,11 +540,9 @@ def main():
 				],
 			)
 
-			beneficiaries_by_customer = defaultdict(list)
-			customer_ids_with_accounts = list(customer_accounts)
 			beneficiary_rows = []
 			for beneficiary_id in new_ids["beneficiaries"]:
-				customer_id = rng.choice(customer_ids_with_accounts)
+				customer_id = rng.choice(list(customer_accounts))
 				beneficiaries_by_customer[customer_id].append(beneficiary_id)
 				beneficiary_rows.append(
 					(
@@ -637,9 +702,22 @@ def main():
 				],
 			)
 
+			customers_with_accounts_and_beneficiaries = [
+				customer_id
+				for customer_id in beneficiaries_by_customer
+				if customer_accounts.get(customer_id)
+			]
+			if COUNTS["payment_orders"] and not customers_with_accounts_and_beneficiaries:
+				raise RuntimeError(
+					"Cannot generate payment orders: no customer has both an "
+					"account and a beneficiary."
+				)
+
 			order_rows = []
 			for order_id in new_ids["payment_orders"]:
-				customer_id = rng.choice(list(beneficiaries_by_customer))
+				customer_id = rng.choice(
+					customers_with_accounts_and_beneficiaries
+				)
 				account_id = rng.choice(customer_accounts[customer_id])
 				beneficiary_id = rng.choice(
 					beneficiaries_by_customer[customer_id]
@@ -696,12 +774,31 @@ def main():
 					f"Expected to append configured rows to every table; got {inserted}."
 				)
 
-	total_rows = sum(inserted.values())
+			total_rows = sum(inserted.values())
+			if total_rows != DAILY_BATCH_ROWS:
+				raise RuntimeError(
+					f"Expected to append {DAILY_BATCH_ROWS:,} daily rows; "
+					f"got {total_rows:,}."
+				)
+			cursor.execute(
+				f"INSERT INTO {DAILY_RUNS_TABLE} (load_date, rows_inserted) "
+				"VALUES (%s, %s)",
+				(run_date, total_rows),
+			)
+
 	print(
-		f"Appended {total_rows:,} rows across {len(inserted)} existing "
-		"tables in schema bfsi_practice."
+		f"Appended {total_rows:,} rows for {run_date.isoformat()}: "
+		f"{inserted['transactions']:,} transactions, "
+		f"{inserted['card_transactions']:,} card transactions, "
+		f"{inserted['loan_payments']:,} loan payments, "
+		f"{inserted['payment_orders']:,} payment orders, "
+		f"{inserted['complaints']:,} complaints, and "
+		f"{inserted['audit_logs']:,} audit events."
 	)
-	print("No database, schema, or table was created, replaced, or deleted.")
+	print(
+		"Only the daily-run tracking table is created if needed; "
+		"no business table is created, replaced, or deleted."
+	)
 
 
 if __name__ == "__main__":
