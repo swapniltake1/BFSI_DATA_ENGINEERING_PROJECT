@@ -1,14 +1,21 @@
+"""
+Raw ingestion of BFSI transaction events from Azure Event Hubs (Kafka protocol).
+
+The Event Hubs connection string is read from the Databricks secret scope
+`bfsi-pipeline` (key `eventhub-connection-string`) - never from code or
+pipeline settings.
+"""
+
 from pyspark import pipelines as dp
-from pyspark.sql.functions import  *
-from pyspark.sql.types import *
+from pyspark.sql import functions as F
 
+# Event Hubs configuration (non-sensitive values from pipeline settings)
+EH_NAMESPACE = spark.conf.get("EH_NAMESPACE")
+EH_NAME = spark.conf.get("EH_NAME")
+SECRET_SCOPE = spark.conf.get("secret_scope", "bfsi-pipeline")
+SECRET_KEY = spark.conf.get("eventhub_secret_key", "eventhub-connection-string")
 
-# Event Hubs configuration
-EH_NAMESPACE                    = "swap-eventhub"
-EH_NAME                         = "data-event"
-
-#connections
-EH_CONN_STR = spark.conf.get("connection_string")
+EH_CONN_STR = dbutils.secrets.get(scope=SECRET_SCOPE, key=SECRET_KEY)
 
 # Kafka Consumer configuration
 
@@ -27,6 +34,7 @@ KAFKA_OPTIONS = {
 
 
 @dp.table(
+  name="raw_stream",
   comment="Raw transactions events from Event Hubs for BFSI Pipeline"
 )
 def raw_stream():
@@ -37,7 +45,7 @@ def raw_stream():
 
     #converting values to STRING
 
-    df = df.withColumn("txn", col("value").cast("string"))
+    df = df.withColumn("txn", F.col("value").cast("string"))
 
     return df
   
