@@ -18,7 +18,7 @@
 				"typeProperties": {
 					"source": {
 						"type": "PostgreSqlV2Source",
-						"query": "SELECT last_change_id FROM public.etl_control_table WHERE control_name = 'bfsi_row_changes';",
+						"query": "SELECT last_change_id FROM public.etl_change_control WHERE control_name = 'bfsi_row_changes';",
 						"queryTimeout": "02:00:00"
 					},
 					"dataset": {
